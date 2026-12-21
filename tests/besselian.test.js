@@ -1093,6 +1093,36 @@ const SUITE = ['2026-08-12', '2027-08-02', '2043-04-09', '2039-12-15', '2026-02-
   }
 }
 
+// ---------------------------------------------------------------------------
+// 21. The outline's walk leaves a sector that is clear of the Earth without
+//     bisecting it to the bottom. Held against a copy of the module that never
+//     does, at instants when the shadow touches the limb between two samples
+//     and what is left of it there is a point or two.
+//     Mutations: no margin (-1e-3 to 0), which loses those points; and the
+//     line gone, which costs hundreds of times the solutions.
+// ---------------------------------------------------------------------------
+{
+  const src = fs.readFileSync(require.resolve('../js/besselian.js'), 'utf8');
+  const stop = 'if (a.off && m.off && b.off) { emit(null, thB); return; }';
+  ok(src.split(stop).length === 2, 'the walk stops at a clear sector in one place');
+  const mod = { exports: {} };
+  new Function('module', src.replace(stop, ''))(mod);
+  for (const [id, which, t] of [['2026-02-17', 'l2', -38 / 180], ['2026-08-12', 'l2', -173 / 180],
+    ['2029-06-12', 'l1', -217 / 180], ['2030-06-01', 'l2', 385 / 180], ['2044-08-23', 'l2', 132 / 180],
+    ['2048-12-05', 'l2', 210 / 180]]) {
+    const [a, b] = [Bess, mod.exports].map(M => M.shadowOutline(of(id).elements, t, which));
+    ok(b.some(r => r.length < 3), `${id} ${which}: the instant has a run of a point or two`);
+    ok(JSON.stringify(a) === JSON.stringify(b),
+      `${id} ${which}: runs of ${a.map(r => r.length)} points against ${b.map(r => r.length)}`);
+  }
+  // Each solution takes one cosine of its angle, and little else here does.
+  const cos = Math.cos;
+  let n = 0;
+  Math.cos = x => { n++; return cos(x); };
+  try { for (const which of ['l1', 'l2']) Bess.shadowOutline(B, -1.5, which); } finally { Math.cos = cos; }
+  ok(n < 20000, `two outlines half off the Earth take ${n} cosines`);
+}
+
 console.log(fails ? `${fails} FAILURES`
                   : 'besselian.js OK — agrees with eclipsecat.py, DE440s and NASA');
 process.exit(fails ? 1 : 0);
