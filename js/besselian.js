@@ -533,13 +533,17 @@ const Bess = (() => {
         const L = Math.abs(base - zeta * tanf);
         px = e.x + L * ct; py = e.y + L * st;
         p = projectAt(r1, sd1, cd1, sd, cd, dmu, e.mu, px, py);
-        if (!p) return { p: null, px, py };
+        if (!p) return { p: null, px, py, q: 1 - px * px - (py / r1) ** 2 };
         if (Math.abs(p.zeta - zeta) < 1e-10) break;
         zeta = p.zeta;
       }
       return { p, px, py };
     };
-    const pointAt = (th) => { const q = solve(th); return q.p ? [q.p.lat, q.p.lon] : null; };
+    // `off` is a miss by a clear margin, which the walk below stops at.
+    const pointAt = (th) => {
+      const s = solve(th);
+      return { pt: s.p ? [s.p.lat, s.p.lon] : null, off: !s.p && s.q < -1e-3 };
+    };
     // Uniform sampling in the fundamental plane is not uniform on the
     // ground: where the cone passes near a pole a whole sector of angles
     // collapses onto a small patch and its neighbours end up twelve
@@ -549,6 +553,12 @@ const Bess = (() => {
     // misses the Earth means the outline dips off the planet between the
     // two ends: the walk splits the segment there instead of drawing a
     // chord across the limb.
+    // A sector that misses the Earth at both ends and in the middle is not
+    // bisected any further, provided all three miss by more than 1e-3 in q.
+    // With no margin the walk loses the tip of a shadow that touches the limb
+    // between two samples; q bends too little for that to happen past the
+    // margin, by less than 1e-4 over the one degree between them. Bisecting
+    // such a sector to the bottom took four thousand solutions to find nothing.
     // The angle each run of points starts and ends at is kept with it. Where a
     // run ends because the cone ran off the planet, that angle is what the
     // limb closure needs in order to find the rim.
@@ -559,20 +569,21 @@ const Bess = (() => {
       if (p) { if (!cur.length) th0 = th; th1 = th; cur.push(p); }
       else flush();
     };
-    const walk = (pA, thA, pB, thB, d) => {
-      if (d >= 12) { emit(pB, thB); return; }
-      if (pA && pB && !tooFar(pA, pB)) { emit(pB, thB); return; }
-      const thM = (thA + thB) / 2, pM = pointAt(thM);
-      walk(pA, thA, pM, thM, d + 1);
-      walk(pM, thM, pB, thB, d + 1);
+    const walk = (a, thA, b, thB, d) => {
+      if (d >= 12) { emit(b.pt, thB); return; }
+      if (a.pt && b.pt && !tooFar(a.pt, b.pt)) { emit(b.pt, thB); return; }
+      const thM = (thA + thB) / 2, m = pointAt(thM);
+      if (a.off && m.off && b.off) { emit(null, thB); return; }
+      walk(a, thA, m, thM, d + 1);
+      walk(m, thM, b, thB, d + 1);
     };
     let prev = pointAt(0);
-    emit(prev, 0);
+    emit(prev.pt, 0);
     for (let i = 0; i < nth - 1; i++) {
       const thA = 2 * Math.PI * i / (nth - 1), thB = 2 * Math.PI * (i + 1) / (nth - 1);
-      const pB = pointAt(thB);
-      walk(prev, thA, pB, thB, 0);
-      prev = pB;
+      const b = pointAt(thB);
+      walk(prev, thA, b, thB, 0);
+      prev = b;
     }
     flush();
     return { runs: seg, solve, r1, sd1, cd1, sd, cd, dmu, e, tanf,
@@ -865,8 +876,11 @@ const Bess = (() => {
         for (const arc of [[h0, h1], [-h1, -h0]]) {
           const lo = Math.ceil((arc[0] * R2D - base + 180) / 360 * nlon - 0.5);
           const hi = Math.floor((arc[1] * R2D - base + 180) / 360 * nlon - 0.5);
+          // The column, wrapped by hand: the remainder of a division was a
+          // large part of what each cell cost.
+          let i = ((lo % nlon) + nlon) % nlon - 1;
           for (let ii = lo; ii <= hi; ii++) {
-            const i = ((ii % nlon) + nlon) % nlon;
+            if (++i === nlon) i = 0;
             const cH = cHs[i];
             // Geodetic horizon, the same one obsAt and local() use.
             if (r.sp * sd + r.cp * cd * cH <= 0) continue;
