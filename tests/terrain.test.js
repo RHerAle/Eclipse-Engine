@@ -13,7 +13,9 @@
  * to null again (check 1 fails), the cache left holding the failure (check 2),
  * the tile timer and the Overpass timer removed (checks 3 and 4), the
  * query's referrer policy removed (check 5), and the remark ignored (check
- * 6) or every answer taken as an error (check 5).
+ * 6) or every answer taken as an error (check 5). Check 7 fails against the
+ * walls as they were, all at the distance of their nearer end and a whole
+ * step wider on either side.
  */
 'use strict';
 let fails = 0;
@@ -106,6 +108,42 @@ const BULNES = [43.238, -4.818], ARC = { azFrom: 260, azTo: 300 };
     remark: 'runtime error: Query timed out in "query" at line 1 after 26 seconds.' }) });
   ok((await settled(Terrain.buildings(...BULNES, 400))).startsWith('rejected'),
      'an Overpass answer that ran out of time fails, instead of reading as no buildings');
+
+  // 7. A wall is as high at each azimuth as it looks there. The reference is
+  //    the ray from the observer against the wall's own two ends, in metres
+  //    east and north; the walls are 15 m high.
+  const M = Math.cos(BULNES[0] * Math.PI / 180) * 111319.5;
+  for (const [what, a, b] of [['a facade seen broadside', [-60, 20], [60, 20]],
+                              ['a wall running away at a slant', [4, 30], [250, 260]],
+                              ['the same wall, listed from its far end', [250, 260], [4, 30]],
+                              ['a wall across north', [-30, 40], [90, 45]]]) {
+    global.fetch = () => Promise.resolve({ ok: true, json: async () => ({ elements: [{ tags: { height: '15' },
+      geometry: [a, b].map(([e, n]) => ({ lat: BULNES[0] + n / 111132.9, lon: BULNES[1] + e / M })) }] }) });
+    const flat = { step: 1, prof: Array.from({ length: 360 }, (_, az) => ({ az, alt: 0, distM: 0 })) };
+    const { prof } = Terrain.withBuildings(flat, await Terrain.buildings(...BULNES, 400));
+    let worst = 0, seen = 0, stray = 0;
+    const cross = (p, q) => p[0] * q[1] - p[1] * q[0];
+    const run = [b[0] - a[0], b[1] - a[1]];
+    const ends = [a, b].map(([e, n]) => Math.atan2(e, n) * 180 / Math.PI);
+    for (const p of prof) {
+      const dir = [Math.sin(p.az * Math.PI / 180), Math.cos(p.az * Math.PI / 180)];
+      const d = cross(a, run) / cross(dir, run), at = cross(a, dir) / cross(dir, run);
+      if (d > 0 && at >= 0 && at <= 1) {
+        seen++;
+        worst = Math.max(worst, Math.abs(p.alt - Math.atan2(15, d) * 180 / Math.PI));
+      } else if (p.building && Math.min(...ends.map(e => Math.abs(((p.az - e + 540) % 360) - 180))) > 0.5) stray++;
+    }
+    ok(seen > 20 && worst < 0.05, `${what} is as high as it looks at each of ${seen} azimuths (off by ${worst.toFixed(2)} degrees at worst)`);
+    ok(stray === 0, `${what} hides nothing more than half a step past its ends (${stray} azimuths)`);
+  }
+  //    One thinner than the sampling still shows, at the nearest sample and at
+  //    the distance of its nearer end; so does one seen end on.
+  for (const [what, az1] of [['thinner than a step', 10.4], ['seen end on', 10.2]]) {
+    const { prof } = Terrain.withBuildings({ step: 1, prof: [9, 10, 11].map(az => ({ az, alt: 0 })) },
+      { walls: [{ az0: 10.2, az1, dist0: 50, dist1: 200, heightM: 15 }] });
+    ok(prof.map(p => !!p.building).join() === 'false,true,false' && Math.abs(prof[1].distM - 50) < 1e-6,
+       `a wall ${what} shows at the nearest sample, 50 m off (${prof.map(p => p.distM)})`);
+  }
 
   console.log(fails ? `terrain.test.js: ${fails} FAILURES`
     : 'terrain.js OK: a tile that fails or never answers fails the query, and is asked for again');
