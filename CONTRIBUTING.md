@@ -41,8 +41,8 @@ When in doubt, the maintainer will ask for the signature.
 - Keep the calculation free of the DOM and of the network. `radiometry.js` reads
   its own tables, with `load()` in a browser and `setTables()` in Node; the only
   outside services are called from `terrain.js`, which fetches elevation tiles,
-  decodes them through a canvas, and fetches building footprints from Overpass
-  on request. Keep those where they are.
+  decodes them through a canvas, and fetches OpenStreetMap's buildings from
+  OpenFreeMap's vector tiles on request. Keep those where they are.
 - Every numerical change comes with a test that would fail without it, against a
   public reference location.
 - No personal data, no coordinates of private places, in code, tests or history.
