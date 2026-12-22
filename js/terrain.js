@@ -342,6 +342,10 @@ const Terrain = (() => {
     return { walls: out, total, withHeight, guessed };
   }
 
+  // An angle the short way round. Two comparisons: `%` on doubles is a library
+  // call, and withBuildings asks this for every wall at every azimuth.
+  const turn = d => (d > 180 ? d - 360 : d < -180 ? d + 360 : d);
+
   /* How far a wall is along one azimuth, in metres, or null where it is not.
      A wall is straight between its ends: seen broadside its middle is nearer
      than either of them, and seen at a slant one end can be hundreds of metres
@@ -350,8 +354,7 @@ const Terrain = (() => {
      Manhattan the skyline was over two degrees too high, and in front of a long
      facade it was too low. Up to `slack` degrees past an end, the end counts. */
   function wallDist(q, az, slack) {
-    const span = ((q.az1 - q.az0 + 540) % 360) - 180;
-    const off = ((az - q.az0 - span / 2 + 900) % 360) - 180;      // from its middle
+    const span = turn(q.az1 - q.az0), off = turn(az - q.az0 - span / 2);   // from its middle
     const half = Math.abs(span) / 2;
     if (Math.abs(off) > half + slack) return null;
     const s = span * D2R, a = Math.max(-half, Math.min(half, off)) * D2R + s / 2;
