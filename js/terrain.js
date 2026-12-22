@@ -335,37 +335,54 @@ const Terrain = (() => {
           const dx = (q.lon - lon) * 111319.5 * Math.cos(lat * D2R);
           return { az: (Math.atan2(dx, dy) / D2R + 360) % 360, dist: Math.hypot(dx, dy) };
         });
-        const dist = Math.max(3, Math.min(seg[0].dist, seg[1].dist));
-        out.push({ az0: seg[0].az, az1: seg[1].az, distM: dist, heightM: h, guess,
-                   alt: Math.atan2(h - (dist * dist) / (2 * R_EFF), dist) / D2R });
+        out.push({ az0: seg[0].az, az1: seg[1].az, dist0: seg[0].dist, dist1: seg[1].dist,
+                   distM: Math.max(3, Math.min(seg[0].dist, seg[1].dist)), heightM: h, guess });
       }
     }
     return { walls: out, total, withHeight, guessed };
   }
 
+  // An angle the short way round. Two comparisons: `%` on doubles is a library
+  // call, and withBuildings asks this for every wall at every azimuth.
+  const turn = d => (d > 180 ? d - 360 : d < -180 ? d + 360 : d);
+
+  /* How far a wall is along one azimuth, in metres, or null where it is not.
+     A wall is straight between its ends: seen broadside its middle is nearer
+     than either of them, and seen at a slant one end can be hundreds of metres
+     behind the other. The nearer end's distance used to stand for the whole
+     wall, with a full step of margin: at 46 % of the azimuths around a point in
+     Manhattan the skyline was over two degrees too high, and in front of a long
+     facade it was too low. Up to `slack` degrees past an end, the end counts. */
+  function wallDist(q, az, slack) {
+    const span = turn(q.az1 - q.az0), off = turn(az - q.az0 - span / 2);   // from its middle
+    const half = Math.abs(span) / 2;
+    if (Math.abs(off) > half + slack) return null;
+    const s = span * D2R, a = Math.max(-half, Math.min(half, off)) * D2R + s / 2;
+    // The ray against the line through both ends. A wall seen end on has no
+    // width, and is as near as its nearer end.
+    const d = q.dist0 * q.dist1 * Math.sin(s) / (q.dist0 * Math.sin(a) + q.dist1 * Math.sin(s - a));
+    return Math.max(3, d || Math.min(q.dist0, q.dist1));
+  }
+
   // Fold the buildings into a skyline, taking whichever is higher at each
-  // azimuth. A footprint vertex covers a slice of sky, not a line, so each one
-  // is spread over the angular width it really subtends.
+  // azimuth, each wall at the distance it has there.
   function withBuildings(hz, b) {
     if (!b || !b.walls.length) return hz;
     const prof = hz.prof.map(p => Object.assign({}, p));
     for (const q of b.walls) {
-      // The wall spans from one end's azimuth to the other's, the short way
-      // round; a margin of one profile step keeps a wall that is thinner than
-      // the sampling from falling between two samples.
-      const mid = q.az0 + (((q.az1 - q.az0 + 540) % 360) - 180) / 2;
-      const half = Math.abs((((q.az1 - q.az0 + 540) % 360) - 180)) / 2 + hz.step;
       for (const p of prof) {
-        const da = Math.abs(((p.az - mid + 540) % 360) - 180);
-        if (da <= half && q.alt > p.alt) {
-          p.alt = q.alt; p.distM = q.distM; p.building = true;
-        }
+        // Half a step to either side is all it takes for a wall thinner than
+        // the sampling not to fall between two samples.
+        const d = wallDist(q, p.az, hz.step / 2);
+        if (d === null) continue;
+        const alt = Math.atan2(q.heightM - d * d / (2 * R_EFF), d) / D2R;
+        if (alt > p.alt) { p.alt = alt; p.distM = d; p.building = true; }
       }
     }
     return Object.assign({}, hz, { prof, buildings: b });
   }
 
-  return { horizon, altAt, slice, buildings, withBuildings, zoomFor,
+  return { horizon, altAt, slice, buildings, wallDist, withBuildings, zoomFor,
            credit: CREDIT, bytes: () => footprint };
 })();
 
