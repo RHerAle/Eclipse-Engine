@@ -377,8 +377,10 @@ const Terrain = (() => {
    * else, and the only decent thing to do is say how many had a height.
    *
    * It goes out to a shared public service, so it is asked for explicitly and
-   * never as part of anything else. What it says of the visitor is the tile,
-   * a square of up to 2.4 km, and not the point.
+   * never as part of anything else. What it says of the visitor is which
+   * tiles come within 400 m of the point. That places it in a box of 0.4 to
+   * 1.6 km a side, smaller past 60 degrees of latitude, and never gives the
+   * coordinate.
    */
   async function buildings(lat, lon, radiusM) {
     radiusM = radiusM || 400;
