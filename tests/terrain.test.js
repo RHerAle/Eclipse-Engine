@@ -16,7 +16,9 @@
  * or an error status taken as an answer (check 6), and, in checks 7 and 8, a 5 taken as a height,
  * both tiles counting the building they share, the cut at a tile's margin
  * kept as a wall, every outline kept or every outline dropped, north and
- * south swapped, the courtyard dropped, and the distance taken to a corner.
+ * south swapped, the courtyard dropped, and the distance taken to a corner. Check 9 fails
+ * against the walls as they were, all at the distance of their nearer end and
+ * a whole step wider on either side.
  */
 'use strict';
 let fails = 0;
@@ -161,7 +163,7 @@ const BULNES = [43.238, -4.818], ARC = { azFrom: 260, azTo: 300 };
   ok(b.total === 1 && b.withHeight === 1 && b.walls.length === 4, `one building, with a height and four walls (${b.total}, ${b.withHeight}, ${b.walls.length})`);
   ok(Math.abs(wall.distM / UNIT - Math.hypot(50, 100)) < 1, `at its distance (${wall.distM / UNIT} units)`);
   ok(b.walls.every(w => w.az0 > 300 && w.az0 < 360), `and to the north-west (${b.walls.map(w => w.az0.toFixed(0))})`);
-  ok(Math.abs(wall.alt - Math.atan2(20, wall.distM) * 180 / Math.PI) < 0.01, 'as high as 20 m look from there');
+  ok(wall.heightM === 20, `and as high as the tile says (${wall.heightM})`);
 
   b = await look({ [A]: tile([{ h: 5, rings: [box(3900, 1800, 3950, 1900)] }, { h: 4, rings: [box(3800, 1800, 3850, 1900)] },
                               { h: 30, rings: [box(3000, 1800, 3050, 1900)] }]) });
@@ -191,6 +193,43 @@ const BULNES = [43.238, -4.818], ARC = { azFrom: 260, azTo: 300 };
   b = await look({ [A]: tile([{ h: 15, rings: [box(3800, 1800, 4000, 2000), yard(3880, 1880, 3920, 1920)] }]) }, place(3900, 1900));
   ok(b.total === 1 && b.walls.length === 8, `a courtyard is part of its building (${b.total}, ${b.walls.length} walls)`);
   ok(Math.abs(Math.min(...b.walls.map(w => w.distM)) / UNIT - Math.hypot(20, 20)) < 1, 'and its walls are the near ones');
+
+  // 9. A wall is as high at each azimuth as it looks there. The reference is
+  //    the ray from the observer against the wall's own two ends, in metres
+  //    east and north; the walls are 15 m high, and what closes each ring is
+  //    behind them. Listed from its far end is how a courtyard's wall comes.
+  const FROM = [2000, 2000], onTile = ([e, n]) => [Math.round(FROM[0] + e / UNIT), Math.round(FROM[1] - n / UNIT)];
+  for (const [what, ...ends0] of [['a facade seen broadside', [-60, 20], [60, 20]],
+                                  ['a wall running away at a slant', [4, 30], [250, 260]],
+                                  ['the same wall, listed from its far end', [250, 260], [4, 30]],
+                                  ['a wall across north', [-30, 40], [90, 45]]]) {
+    const ring = [...ends0, [0, 1].map(i => (ends0[0][i] + ends0[1][i]) * 0.6)].map(onTile);
+    const [a, b] = ring.map(([x, y]) => [(x - FROM[0]) * UNIT, (FROM[1] - y) * UNIT]);
+    const flat = { step: 1, prof: Array.from({ length: 360 }, (_, az) => ({ az, alt: 0, distM: 0 })) };
+    const { prof } = Terrain.withBuildings(flat, await look({ [A]: tile([{ h: 15, rings: [ring] }]) }, place(...FROM)));
+    let worst = 0, seen = 0, stray = 0;
+    const cross = (p, q) => p[0] * q[1] - p[1] * q[0];
+    const run = [b[0] - a[0], b[1] - a[1]];
+    const ends = [a, b].map(([e, n]) => Math.atan2(e, n) * 180 / Math.PI);
+    for (const p of prof) {
+      const dir = [Math.sin(p.az * Math.PI / 180), Math.cos(p.az * Math.PI / 180)];
+      const d = cross(a, run) / cross(dir, run), at = cross(a, dir) / cross(dir, run);
+      if (d > 0 && at >= 0 && at <= 1) {
+        seen++;
+        worst = Math.max(worst, Math.abs(p.alt - Math.atan2(15, d) * 180 / Math.PI));
+      } else if (p.building && Math.min(...ends.map(e => Math.abs(((p.az - e + 540) % 360) - 180))) > 0.5) stray++;
+    }
+    ok(seen > 20 && worst < 0.05, `${what} is as high as it looks at each of ${seen} azimuths (off by ${worst.toFixed(2)} degrees at worst)`);
+    ok(stray === 0, `${what} hides nothing more than half a step past its ends (${stray} azimuths)`);
+  }
+  //    One thinner than the sampling still shows, at the nearest sample and at
+  //    the distance of its nearer end; so does one seen end on.
+  for (const [what, az1] of [['thinner than a step', 10.4], ['seen end on', 10.2]]) {
+    const { prof } = Terrain.withBuildings({ step: 1, prof: [9, 10, 11].map(az => ({ az, alt: 0 })) },
+      { walls: [{ az0: 10.2, az1, dist0: 50, dist1: 200, heightM: 15 }] });
+    ok(prof.map(p => !!p.building).join() === 'false,true,false' && Math.abs(prof[1].distM - 50) < 1e-6,
+       `a wall ${what} shows at the nearest sample, 50 m off (${prof.map(p => p.distM)})`);
+  }
 
   console.log(fails ? `terrain.test.js: ${fails} FAILURES`
     : 'terrain.js OK: what fails or never answers fails the query, and the buildings are read whole');
