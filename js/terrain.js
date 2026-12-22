@@ -29,10 +29,11 @@ const Terrain = (() => {
   // their documented format.
   const TILES = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium';
 
-  // How long any one request here is waited for: a tile, or the Overpass
-  // query. One that never answered used to leave the query pending for the
-  // rest of the visit, under a label saying it was downloading; now it fails
-  // after this, and the caller can say so and offer to ask again.
+  // How long any one request here is waited for: an elevation tile, or the
+  // buildings, all their tiles together. One that never answered used to leave
+  // the query pending for the rest of the visit, under a label saying it was
+  // downloading; now it fails after this, and the caller can say so and offer
+  // to ask again.
   const WAIT_MS = 30000;
 
   // The attribution document IS the licence: the AWS Open Data registry entry
@@ -269,77 +270,196 @@ const Terrain = (() => {
     return hz.prof[i].alt * (1 - f) + hz.prof[i + 1].alt * f;
   }
 
+  // OpenStreetMap's buildings, in the vector tiles OpenFreeMap serves without
+  // a key, in the OpenMapTiles schema. This address answers with the one the
+  // tiles of the current build are at.
+  const BUILDINGS = 'https://tiles.openfreemap.org/planet';
+  const BUILDING_ZOOM = 14;                // the only one with the heights
+  const NO_HEIGHT = 5;                     // what a building without one is given
+
+  /* The `building` layer of a Mapbox Vector Tile, version 2.1 of the
+     specification: its extent, and per feature the height, whether the
+     building is drawn by its parts instead, and the rings, closed, as [x, y]
+     in tile units with y down. Bytes that are not a tile throw: an error page
+     read as a tile would say that no building is mapped there. */
+  function buildingLayer(bytes) {
+    const utf8 = b => new TextDecoder().decode(b);
+    const varint = r => {
+      let v = 0, s = 1, c;
+      do { c = r.b[r.p++]; v += (c & 127) * s; s *= 128; } while (c & 128);
+      return v;
+    };
+    const packed = b => {
+      const r = { b, p: 0 }, out = [];
+      while (r.p < b.length) out.push(varint(r));
+      return out;
+    };
+    // A message, as [field number, value]: a number, or the bytes of anything
+    // that is not a varint.
+    const fields = b => {
+      const r = { b, p: 0 }, out = [];
+      while (r.p < b.length) {
+        const key = varint(r), wire = key & 7;
+        if (![0, 1, 2, 5].includes(wire)) throw new Error('buildings: not a vector tile');
+        const v = wire === 1 ? 8 : wire === 5 ? 4 : varint(r);   // the value, or how long it is
+        out.push([key >>> 3, wire ? b.subarray(r.p, r.p += v) : v]);
+      }
+      if (r.p > b.length) throw new Error('buildings: the tile is cut short');
+      return out;
+    };
+    const all = (f, n) => f.filter(q => q[0] === n).map(q => q[1]);
+    const zigzag = n => (n >>> 1) ^ -(n & 1);
+
+    const layer = all(fields(bytes), 3).map(fields).find(l => utf8(all(l, 1)[0]) === 'building');
+    if (!layer) return { extent: 1, features: [] };
+    const keys = all(layer, 3).map(utf8);
+    const values = all(layer, 4).map(b => {
+      const [n, v] = fields(b)[0];
+      return n === 6 ? zigzag(v) : v;
+    });
+    const features = all(layer, 2).map(b => {
+      const f = fields(b), tags = {}, rings = [];
+      const t = packed(all(f, 2)[0]), g = packed(all(f, 4)[0]);
+      for (let i = 0; i < t.length; i += 2) tags[keys[t[i]]] = values[t[i + 1]];
+      let x = 0, y = 0;
+      for (let i = 0; i < g.length;) {
+        const cmd = g[i] & 7, n = g[i++] >>> 3;
+        if (cmd === 1) rings.push([]);
+        const ring = rings[rings.length - 1];
+        if (cmd === 7) ring.push(ring[0]);
+        else for (let j = 0; j < n; j++)
+          ring.push([x += zigzag(g[i++]), y += zigzag(g[i++])]);
+      }
+      return { height: tags.render_height, byParts: !!tags.hide_3d, rings };
+    });
+    return { extent: all(layer, 5)[0] || 4096, features };
+  }
+
+  // Twice the area a ring encloses, positive for an outer ring and negative
+  // for a courtyard: the specification fixes the winding.
+  const area2 = g => {
+    let s = 0;
+    for (let i = 0; i + 1 < g.length; i++) s += g[i][0] * g[i + 1][1] - g[i + 1][0] * g[i][1];
+    return s;
+  };
+  const inside = (g, [x, y]) => {
+    let c = false;
+    for (let i = 0; i + 1 < g.length; i++) {
+      const [ax, ay] = g[i], [bx, by] = g[i + 1];
+      if ((ay > y) !== (by > y) && x < (bx - ax) * (y - ay) / (by - ay) + ax) c = !c;
+    }
+    return c;
+  };
+
+  // The part of the segment a-b inside the tile's own square, or null. A tile
+  // carries a margin of its neighbours, and a building across the edge comes
+  // in both, cut at the margin: taking from each tile its own square gives
+  // every wall once, and leaves the cut, which is no wall, out.
+  function ownPart(a, b, extent) {
+    let t0 = 0, t1 = 1;
+    for (const i of [0, 1]) {
+      const d = b[i] - a[i];
+      if (!d) { if (a[i] < 0 || a[i] >= extent) return null; continue; }
+      const u = -a[i] / d, v = (extent - a[i]) / d;
+      t0 = Math.max(t0, Math.min(u, v)); t1 = Math.min(t1, Math.max(u, v));
+    }
+    return t0 < t1 ? [t0, t1].map(t => [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]) : null;
+  }
+
   /* Buildings, where anyone has bothered to say how tall they are.
    *
-   * OpenStreetMap carries `height` in metres or `building:levels`, and the
-   * coverage is the whole story: measured in August 2026, of the buildings
-   * within 400 m, Manhattan declared a height for 82 % of them, Zaragoza for
-   * 0.2 % (20 % gave levels), Nairobi for 3 %. So this can answer the question
-   * where the data happens to exist and cannot answer it anywhere else, and
-   * the only decent thing to do is say which of the two happened. Levels are
-   * converted at 3 m each, which is a guess and is labelled as one.
+   * The coverage is the whole story. The tiles give a building its `height`,
+   * or its storeys at 3.66 m each, or 5 when OpenStreetMap has neither, always
+   * rounded up to a whole metre, and do not say which of the three it was. So
+   * a 5 is read as nobody having said, which also leaves out whatever is
+   * declared between 4 and 5 m; storeys cannot be told from metres. This can answer the
+   * question where the data happens to exist and cannot answer it anywhere
+   * else, and the only decent thing to do is say how many had a height.
    *
-   * It goes out to a shared public endpoint, so it is asked for explicitly and
-   * never as part of anything else.
+   * It goes out to a shared public service, so it is asked for explicitly and
+   * never as part of anything else. What it says of the visitor is which
+   * tiles come within 400 m of the point. That places it in a box of 0.4 to
+   * 1.6 km a side, smaller past 60 degrees of latitude, and never gives the
+   * coordinate.
    */
   async function buildings(lat, lon, radiusM) {
     radiusM = radiusM || 400;
-    // `maxsize` is the memory the query declares, and the server admits a
-    // query only while it fits in half of what is free: the default, 512 MiB,
-    // waits for a whole GiB. The densest places measured in September 2026,
-    // Amsterdam (1415 buildings within 400 m), Tokyo and Manhattan, each ran
-    // in 4 MiB.
-    const q = `[out:json][timeout:25][maxsize:33554432];way["building"](around:${radiusM},${lat},${lon});out geom;`;
-    // The server's own limit is the 25 s in the query; this one covers a
-    // server that never gets to apply it.
+    // Tiles stop at the Mercator limit, and just short of it they are so small
+    // that the radius would ask for dozens.
+    if (Math.abs(lat) > 85) throw new Error('buildings: no tiles past 85 degrees');
+    const n = 2 ** BUILDING_ZOOM;
+    // Metres of ground per tile, across and down.
+    const deg = 360 / n * Math.cos(lat * D2R), mx = 111319.5 * deg, my = 111132.9 * deg;
+    const cx = xOf(lon, n), cy = yOf(lat, n), r = radiusM / my;
+
     const ac = new AbortController(), timer = setTimeout(() => ac.abort(), WAIT_MS);
-    let d;
+    const get = async url => {
+      const a = await fetch(url, { signal: ac.signal });
+      if (!a.ok) throw new Error('buildings: ' + a.status);
+      return a;
+    };
+    let tiles;
     try {
-      // overpass-api.de answers 406 to a query that comes with no Referer,
-      // and a page under `Referrer-Policy: no-referrer`, as eclipseradar.com
-      // is, sends none. The 406 carries no CORS header, so the browser
-      // reports it as a network failure. Measured on 30 September 2026: 406
-      // without, 200 with. 'origin' sends the site's address and nothing
-      // else, which the Origin header of this same request already carries.
-      const r = await fetch('https://overpass-api.de/api/interpreter',
-                            { method: 'POST', body: q, signal: ac.signal, referrerPolicy: 'origin' });
-      if (!r.ok) throw new Error('overpass ' + r.status);
-      d = await r.json();
+      const jobs = [];
+      const url = (await (await get(BUILDINGS)).json()).tiles[0];
+      for (let x = Math.floor(cx - r); x <= cx + r; x++)
+        for (let y = Math.floor(cy - r); y <= cy + r; y++)
+          jobs.push(get(url.replace('{z}', BUILDING_ZOOM).replace('{x}', ((x % n) + n) % n).replace('{y}', y))
+            .then(a => a.arrayBuffer())
+            .then(b => Object.assign(buildingLayer(new Uint8Array(b)), { x, y })));
+      tiles = await Promise.all(jobs);
     } finally { clearTimeout(timer); }
-    // A query that runs out of time or memory is still answered 200, with
-    // what it had found by then, often nothing, and a remark saying why.
-    // Read as an answer, that told the visitor no building was mapped there.
-    if (/runtime error/.test(d.remark || '')) throw new Error('overpass ' + d.remark);
-    const out = [];
-    let total = 0, guessed = 0;
-    let withHeight = 0;
-    for (const w of d.elements || []) {
-      total++;
-      const t = w.tags || {};
-      let h = parseFloat(t.height);
-      let guess = false;
-      if (!(h > 0)) {
-        const lv = parseFloat(t['building:levels']);
-        if (lv > 0) { h = lv * 3 + 1; guess = true; }
-      }
-      if (!(h > 0) || !w.geometry) continue;
-      if (guess) guessed++;
-      withHeight++;
-      // Wall by wall, not corner by corner. A block seen broadside covers the
-      // whole slice of sky between its two ends, and marking only the corners
-      // leaves the middle of the wall as a hole to see the Sun through.
-      const g = w.geometry;
-      for (let i = 0; i + 1 < g.length; i++) {
-        const seg = [g[i], g[i + 1]].map(q => {
-          const dy = (q.lat - lat) * 111132.9;
-          const dx = (q.lon - lon) * 111319.5 * Math.cos(lat * D2R);
-          return { az: (Math.atan2(dx, dy) / D2R + 360) % 360, dist: Math.hypot(dx, dy) };
-        });
-        out.push({ az0: seg[0].az, az1: seg[1].az, dist0: seg[0].dist, dist1: seg[1].dist,
-                   distM: Math.max(3, Math.min(seg[0].dist, seg[1].dist)), heightM: h, guess });
+
+    const walls = [];
+    let total = 0, withHeight = 0;
+    for (const { x, y, extent, features } of tiles) {
+      // From tile units to metres east and north of the point.
+      const east = q => (x + q[0] / extent - cx) * mx, north = q => (cy - y - q[1] / extent) * my;
+      const rings = features.flatMap(f => f.rings.map(g =>
+        ({ g, h: f.height, said: f.height > 0 && f.height !== NO_HEIGHT, byParts: f.byParts })));
+      const parts = rings.filter(o => o.said && !o.byParts && area2(o.g) > 0)
+        .map(({ g, h }) => ({ h, mid: [0, 1].map(i => g.reduce((s, q) => s + q[i], 0) / g.length) }));
+      let gone = false;
+      for (const { g, h, said, byParts } of rings) {
+        // An outline its parts stand in for is left to them, unless none of
+        // them reaches its height: then the part that does has not declared
+        // it, and without the outline a block of 19 m vanished. A courtyard
+        // comes after its outline and goes with it.
+        const outer = area2(g) > 0;
+        if (outer) gone = byParts && (!said || parts.some(p => p.h >= h - 1 && inside(g, p.mid)));
+        if (gone) continue;
+        // The nearest point of the ring to the observer, in tile units.
+        let near = Infinity, at;
+        for (let i = 0; i + 1 < g.length; i++) {
+          const a = g[i], b = g[i + 1];
+          const ax = east(a), ay = north(a), dx = east(b) - ax, dy = north(b) - ay;
+          const t = Math.max(0, Math.min(1, -(ax * dx + ay * dy) / (dx * dx + dy * dy || 1)));
+          const d = Math.hypot(ax + t * dx, ay + t * dy);
+          if (d < near) { near = d; at = [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]; }
+        }
+        if (near > radiusM) continue;
+        // Counted where its nearest point is, so that one across the edge of
+        // two tiles counts once. A courtyard is not a building, but its walls
+        // are the ones in front of whoever stands in it.
+        if (outer && at.every(v => v >= 0 && v < extent)) { total++; if (said) withHeight++; }
+        if (!said) continue;
+        // Wall by wall, not corner by corner. A block seen broadside covers the
+        // whole slice of sky between its two ends, and marking only the corners
+        // leaves the middle of the wall as a hole to see the Sun through.
+        // shortcut: a part that starts above the ground is drawn down to it,
+        // since the skyline keeps one angle per azimuth; most stand on an
+        // arcade or a podium. Matters for a Sun seen under a bridge.
+        for (let i = 0; i + 1 < g.length; i++) {
+          const own = ownPart(g[i], g[i + 1], extent);
+          if (!own) continue;
+          const [p, q] = own.map(c => ({ az: (Math.atan2(east(c), north(c)) / D2R + 360) % 360,
+                                         dist: Math.hypot(east(c), north(c)) }));
+          walls.push({ az0: p.az, az1: q.az, dist0: p.dist, dist1: q.dist,
+                       distM: Math.max(3, Math.min(p.dist, q.dist)), heightM: h });
+        }
       }
     }
-    return { walls: out, total, withHeight, guessed };
+    return { walls, total, withHeight };
   }
 
   // An angle the short way round. Two comparisons: `%` on doubles is a library
